@@ -185,6 +185,14 @@ class Keychain:
     
     ###########################################################
 
+    ################### OBSERVATIONS ##########################
+    OBS_PRIVATE_AND_PCA = "obs_private_and_pca"
+    OBS_PRIVATE_ONLY = "obs_private_only"
+    OBS_PCA_ONLY = "obs_pca_only"
+    OBS_PRIVATE_TOP7 = "obs_private_top7"
+    OBS_PRIVATE_AND_AE = "obs_private_and_ae"
+    OBS_AE_ONLY = "obs_ae_only"
+
     ###################### ZENODO DATA ########################
 
     ZENODO_RECORD_ID = 14866276

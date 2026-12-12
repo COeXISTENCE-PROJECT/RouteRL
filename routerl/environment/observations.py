@@ -1365,3 +1365,474 @@ class TripInfoWithETASumo(TripInfoWithETAMaskNorm):
         full_obs = np.concatenate([np.array(base_obs, dtype=np.float32), edge_vec])
         self.observations[str(agent_id)] = full_obs.copy()
         return full_obs
+
+
+import joblib
+from sklearn.decomposition import PCA
+import torch
+import torch.nn as nn
+
+import requests
+
+ZENODO_OBS_RECORD_ID = 25132576
+
+
+def _resolve_records_dir(records_dir: Optional[str]) -> str:
+    if records_dir:
+        return records_dir
+    return "training_records"
+
+
+def _download_zenodo_file(record_id: int, filename: str, dest_path: str) -> None:
+    api_url = f"https://zenodo.org/api/records/{record_id}"
+    response = requests.get(api_url, timeout=30)
+    response.raise_for_status()
+    data = response.json()
+
+    download_url = None
+    for file_info in data.get("files", []):
+        if file_info.get("key") == filename:
+            download_url = file_info.get("links", {}).get("self")
+            break
+
+    if not download_url:
+        raise FileNotFoundError(
+            f"File '{filename}' not found in Zenodo record {record_id} ({ZENODO_URL})."
+        )
+
+    os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
+    file_response = requests.get(download_url, stream=True, timeout=60)
+    file_response.raise_for_status()
+
+    with open(dest_path, "wb") as out_file:
+        for chunk in file_response.iter_content(chunk_size=1024):
+            if chunk:
+                out_file.write(chunk)
+
+
+def _resolve_model_artifact_path(
+    path: str,
+    filename: str,
+    records_dir: Optional[str],
+    record_id: int = ZENODO_OBS_RECORD_ID,
+) -> str:
+    if path != "NA":
+        if not os.path.exists(path):
+            raise FileNotFoundError(
+                f"Artifact not found at '{path}'. Provide a valid path or set it to 'NA' "
+                f"to download default Ingolstadt weights from Zenodo ({ZENODO_URL})."
+            )
+        return path
+
+    target_dir = _resolve_records_dir(records_dir)
+    target_path = os.path.join(target_dir, filename)
+    if not os.path.exists(target_path):
+        _download_zenodo_file(record_id=record_id, filename=filename, dest_path=target_path)
+    return target_path
+
+
+
+
+ZENODO_URL = "https://doi.org/10.5281/zenodo.25132576"
+
+def _validate_observation_size(
+    observation: np.ndarray,
+    expected_size: int,
+    context: str,
+) -> np.ndarray:
+    observation = np.asarray(observation, dtype=np.float32)
+    if observation.shape != (expected_size,):
+        raise RuntimeError(
+            f"{context} has shape {observation.shape}; expected ({expected_size},)"
+        )
+    return observation
+
+
+class TripInfoWithETAPCA(TripInfoWithETASumo):
+    """Combine the agent's base observation with a PCA-reduced SUMO edge state.
+
+    Pretrained weights for Ingolstadt are available on Zenodo: see ZENODO_URL.
+    """
+
+    def __init__(
+        self,
+        *args,
+        n_components: int = 35,
+        pca_path: str = "NA",
+        scaler_path: str = "NA",
+        records_dir: Optional[str] = None,
+        **kwargs,
+    ) -> None:
+        if not isinstance(n_components, (int, np.integer)) or n_components <= 0:
+            raise ValueError(f"n_components must be a positive integer, got {n_components!r}")
+
+        self.n_components = int(n_components)
+
+        resolved_pca_path = _resolve_model_artifact_path(
+            path=pca_path,
+            filename="trained_pca_model.pkl",
+            records_dir=records_dir,
+        )
+        self.pca = joblib.load(resolved_pca_path)
+        components = getattr(self.pca, "components_", None)
+        if components is None or np.ndim(components) != 2:
+            raise ValueError(f"PCA model at {resolved_pca_path} is not fitted or has invalid components_")
+        if self.n_components > components.shape[0]:
+            raise ValueError(
+                f"Requested {self.n_components} PCA components, but the model provides "
+                f"only {components.shape[0]}"
+            )
+        self.pca_input_size = int(components.shape[1])
+
+        # PCA is fitted on scaled edge features, so the matching scaler is required at runtime.
+        resolved_scaler_path = _resolve_model_artifact_path(
+            path=scaler_path,
+            filename="scaler.pkl",
+            records_dir=records_dir,
+        )
+        self.scaler = joblib.load(resolved_scaler_path)
+        scaler_features = int(getattr(self.scaler, "n_features_in_", 0))
+        if scaler_features != self.pca_input_size:
+            raise ValueError(
+                f"Scaler expects {scaler_features} features, "
+                f"but the PCA model expects {self.pca_input_size}"
+            )
+
+        super().__init__(*args, **kwargs)
+        self.OBS_SIZE = self.BASE_OBS_SIZE + self.n_components
+        self.observations = self.reset_observation()
+
+    def refresh_edge_metadata(self) -> None:
+        super().refresh_edge_metadata()
+        if self.edge_vec_len and self.edge_vec_len != self.pca_input_size:
+            raise ValueError(
+                f"SUMO edge vector has {self.edge_vec_len} features, but the PCA model "
+                f"expects {self.pca_input_size}"
+            )
+        if hasattr(self, "BASE_OBS_SIZE"):
+            self.OBS_SIZE = self.BASE_OBS_SIZE + self.n_components
+
+    def reset_observation(self) -> dict:
+        base_obs = super(TripInfoWithETASumo, self).reset_observation()
+        obs = {}
+        for k, v in base_obs.items():
+            base_part = np.array(v, dtype=np.float32)[:self.BASE_OBS_SIZE]
+            _validate_observation_size(base_part, self.BASE_OBS_SIZE, f"Base observation for agent {k}")
+            pca_pad = np.zeros(self.n_components, dtype=np.float32)
+            obs[k] = _validate_observation_size(
+                np.concatenate([base_part, pca_pad]),
+                self.BASE_OBS_SIZE + self.n_components,
+                f"Reset PCA observation for agent {k}",
+            )
+
+        self.observations = obs
+        return obs
+
+    def agent_observations(self, agent_id: str, all_agents: List[Any], agent_selection: str, travel_times: List[Any]) -> np.ndarray:
+        full_obs = super().agent_observations(agent_id, all_agents, agent_selection, travel_times)
+        if self.edge_vec_len == 0:
+            raise RuntimeError(
+                "Cannot compute a PCA observation because SUMO edge metadata is empty. "
+                "Ensure the simulator has started and edge metadata has been refreshed."
+            )
+
+        full_obs = _validate_observation_size(
+            full_obs,
+            self.BASE_OBS_SIZE + self.edge_vec_len,
+            f"SUMO observation for agent {agent_id}",
+        )
+
+        base_obs_len = len(full_obs) - self.edge_vec_len
+        base_obs = full_obs[:base_obs_len]
+        edge_vec = full_obs[base_obs_len:]
+
+        # Apply scaler first, then PCA (model was fitted on scaled edge vectors).
+        edge_scaled = np.asarray(
+            self.scaler.transform(edge_vec.reshape(1, -1)),
+            dtype=np.float32,
+        )
+        reduced = np.asarray(self.pca.transform(edge_scaled), dtype=np.float32)
+        if reduced.ndim != 2 or reduced.shape[0] != 1 or reduced.shape[1] < self.n_components:
+            raise RuntimeError(
+                f"PCA returned shape {reduced.shape}; expected one row with at least "
+                f"{self.n_components} components"
+            )
+        reduced_edge_vec = reduced[0, :self.n_components]
+        final_obs = _validate_observation_size(
+            np.concatenate([base_obs, reduced_edge_vec]),
+            self.BASE_OBS_SIZE + self.n_components,
+            f"PCA observation for agent {agent_id}",
+        )
+
+        self.observations[str(agent_id)] = final_obs.copy()
+        return final_obs
+
+
+class ObservationPrivateOnly(TripInfoWithETAMaskNorm):
+    """
+    Uses only the base agent observation: route ETAs, OD/time data, and an
+    optional action mask. It does not load a compression model or SUMO edge state.
+    """
+    pass
+
+
+class ObservationPCAOnly(TripInfoWithETAPCA):
+    """
+    Uses only the PCA components of the SUMO edge state (35 by default),
+    omitting the base agent observation.
+    """
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.OBS_SIZE = self.n_components
+        self.observations = self.reset_observation()
+
+    def refresh_edge_metadata(self) -> None:
+        super().refresh_edge_metadata()
+        self.OBS_SIZE = self.n_components
+
+    def reset_observation(self) -> dict:
+        obs = super().reset_observation()
+        for k, v in obs.items():
+            obs[k] = _validate_observation_size(
+                v[self.BASE_OBS_SIZE:],
+                self.n_components,
+                f"PCA-only reset observation for agent {k}",
+            )
+        self.observations = obs
+        return obs
+
+    def agent_observations(self, agent_id: str, all_agents: list, agent_selection: str, travel_times: list) -> np.ndarray:
+        full_obs = super().agent_observations(agent_id, all_agents, agent_selection, travel_times)
+        pca_obs = _validate_observation_size(
+            full_obs[self.BASE_OBS_SIZE:],
+            self.OBS_SIZE,
+            f"PCA-only observation for agent {agent_id}",
+        )
+
+        self.observations[str(agent_id)] = pca_obs.copy()
+        return pca_obs
+
+
+class ObservationPrivateAndTop7PCA(TripInfoWithETAPCA):
+    """
+    Combines the base agent observation with the first seven PCA components.
+    The resulting size is BASE_OBS_SIZE + 7.
+    """
+    def __init__(self, *args, **kwargs) -> None:
+        self.top_n = 7
+        requested_components = kwargs.get("n_components", 35)
+        if (
+            isinstance(requested_components, (int, np.integer))
+            and requested_components < self.top_n
+        ):
+            raise ValueError(
+                f"Top-{self.top_n} PCA observation requires at least {self.top_n} "
+                f"components, got {requested_components}"
+            )
+        super().__init__(*args, **kwargs)
+        self.OBS_SIZE = self.BASE_OBS_SIZE + self.top_n
+        self.observations = self.reset_observation()
+
+    def refresh_edge_metadata(self) -> None:
+        super().refresh_edge_metadata()
+        if hasattr(self, "BASE_OBS_SIZE"):
+            self.OBS_SIZE = self.BASE_OBS_SIZE + self.top_n
+
+    def reset_observation(self) -> dict:
+        obs = super().reset_observation()
+        for k, v in obs.items():
+            base = v[:self.BASE_OBS_SIZE]
+            pca_top = v[self.BASE_OBS_SIZE : self.BASE_OBS_SIZE + self.top_n]
+            obs[k] = _validate_observation_size(
+                np.concatenate([base, pca_top]),
+                self.BASE_OBS_SIZE + self.top_n,
+                f"Private + top-{self.top_n} PCA reset observation for agent {k}",
+            )
+        self.observations = obs
+        return obs
+
+    def agent_observations(self, agent_id: str, all_agents: list, agent_selection: str, travel_times: list) -> np.ndarray:
+        full_obs = super().agent_observations(agent_id, all_agents, agent_selection, travel_times)
+        base = full_obs[:self.BASE_OBS_SIZE]
+        pca_top = full_obs[self.BASE_OBS_SIZE : self.BASE_OBS_SIZE + self.top_n]
+        final_obs = _validate_observation_size(
+            np.concatenate([base, pca_top]),
+            self.OBS_SIZE,
+            f"Private + top-{self.top_n} PCA observation for agent {agent_id}",
+        )
+
+        self.observations[str(agent_id)] = final_obs.copy()
+        return final_obs
+
+
+class ObservationPrivateAndAE(TripInfoWithETASumo):
+    """
+    Combines the base agent observation with nonlinear Autoencoder features.
+    The resulting size is BASE_OBS_SIZE + latent_dim.
+
+    Pretrained weights for Ingolstadt are available on Zenodo: see ZENODO_URL.
+    """
+    def __init__(
+        self,
+        *args,
+        latent_dim: int = 35,
+        model_path: str = "NA",
+        scaler_path: str = "NA",
+        records_dir: Optional[str] = None,
+        **kwargs,
+    ) -> None:
+        if not isinstance(latent_dim, (int, np.integer)) or latent_dim <= 0:
+            raise ValueError(f"latent_dim must be a positive integer, got {latent_dim!r}")
+        self.latent_dim = int(latent_dim)
+
+        resolved_model_path = _resolve_model_artifact_path(
+            path=model_path,
+            filename="trained_encoder.pt",
+            records_dir=records_dir,
+        )
+        resolved_scaler_path = _resolve_model_artifact_path(
+            path=scaler_path,
+            filename="scaler.pkl",
+            records_dir=records_dir,
+        )
+
+        self.scaler = joblib.load(resolved_scaler_path)
+        input_dim = getattr(self.scaler, "n_features_in_", None)
+        if not isinstance(input_dim, (int, np.integer)) or input_dim <= 0:
+            raise ValueError(
+                f"Scaler at {resolved_scaler_path} must be fitted and expose a positive "
+                "n_features_in_ value"
+            )
+        self.encoder_input_size = int(input_dim)
+
+        self.device = torch.device("cpu")
+        self.encoder = nn.Sequential(
+            nn.Linear(input_dim, 512),
+            nn.LeakyReLU(0.1),
+            nn.Linear(512, 128),
+            nn.LeakyReLU(0.1),
+            nn.Linear(128, self.latent_dim),
+        )
+
+        self.encoder.load_state_dict(torch.load(resolved_model_path, map_location=self.device))
+        self.encoder.eval()
+
+        super().__init__(*args, **kwargs)
+        self.OBS_SIZE = self.BASE_OBS_SIZE + self.latent_dim
+        self.observations = self.reset_observation()
+        
+    def refresh_edge_metadata(self) -> None:
+        super().refresh_edge_metadata()
+        if self.edge_vec_len and self.edge_vec_len != self.encoder_input_size:
+            raise ValueError(
+                f"SUMO edge vector has {self.edge_vec_len} features, but the scaler "
+                f"expects {self.encoder_input_size}"
+            )
+        if hasattr(self, "BASE_OBS_SIZE"):
+            self.OBS_SIZE = self.BASE_OBS_SIZE + self.latent_dim
+
+    def reset_observation(self) -> dict:
+        base_obs = super(TripInfoWithETASumo, self).reset_observation()
+        obs = {}
+        for k, v in base_obs.items():
+            base_part = np.array(v, dtype=np.float32)[:self.BASE_OBS_SIZE]
+            _validate_observation_size(base_part, self.BASE_OBS_SIZE, f"Base observation for agent {k}")
+            ae_pad = np.zeros(self.latent_dim, dtype=np.float32)
+            obs[k] = _validate_observation_size(
+                np.concatenate([base_part, ae_pad]),
+                self.BASE_OBS_SIZE + self.latent_dim,
+                f"Reset autoencoder observation for agent {k}",
+            )
+
+        self.observations = obs
+        return obs
+
+    def agent_observations(self, agent_id: str, all_agents: List[Any], agent_selection: str, travel_times: List[Any]) -> np.ndarray:
+        full_obs = super().agent_observations(agent_id, all_agents, agent_selection, travel_times)
+        if self.edge_vec_len == 0:
+            raise RuntimeError(
+                "Cannot compute an autoencoder observation because SUMO edge metadata "
+                "is empty. Ensure the simulator has started and edge metadata has been refreshed."
+            )
+
+        full_obs = _validate_observation_size(
+            full_obs,
+            self.BASE_OBS_SIZE + self.edge_vec_len,
+            f"SUMO observation for agent {agent_id}",
+        )
+
+        base_obs_len = len(full_obs) - self.edge_vec_len
+        base_obs = full_obs[:base_obs_len]
+        edge_vec = full_obs[base_obs_len:]
+
+        if edge_vec.shape != (self.encoder_input_size,):
+            raise RuntimeError(
+                f"SUMO edge vector has shape {edge_vec.shape}; expected "
+                f"({self.encoder_input_size},)"
+            )
+
+        edge_scaled = np.asarray(
+            self.scaler.transform(edge_vec.reshape(1, -1)),
+            dtype=np.float32,
+        )
+        if edge_scaled.shape != (1, self.encoder_input_size):
+            raise RuntimeError(
+                f"Scaler returned shape {edge_scaled.shape}; expected "
+                f"(1, {self.encoder_input_size})"
+            )
+
+        with torch.no_grad():
+            edge_tensor = torch.tensor(edge_scaled, dtype=torch.float32)
+            encoded = self.encoder(edge_tensor)
+            if encoded.shape != (1, self.latent_dim):
+                raise RuntimeError(
+                    f"Encoder returned shape {tuple(encoded.shape)}; expected "
+                    f"(1, {self.latent_dim})"
+                )
+            ae_out = encoded.numpy().reshape(-1)
+
+        final_obs = _validate_observation_size(
+            np.concatenate([base_obs, ae_out]),
+            self.BASE_OBS_SIZE + self.latent_dim,
+            f"Autoencoder observation for agent {agent_id}",
+        )
+
+        self.observations[str(agent_id)] = final_obs.copy()
+        return final_obs
+
+
+class ObservationAEOnly(ObservationPrivateAndAE):
+    """
+    Uses only the Autoencoder latent vector (35 dimensions by default),
+    omitting the base agent observation.
+    """
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.OBS_SIZE = self.latent_dim
+        self.observations = self.reset_observation()
+
+    def refresh_edge_metadata(self) -> None:
+        super().refresh_edge_metadata()
+        self.OBS_SIZE = self.latent_dim
+
+    def reset_observation(self) -> dict:
+        obs = super().reset_observation()
+        for k, v in obs.items():
+            obs[k] = _validate_observation_size(
+                v[self.BASE_OBS_SIZE:],
+                self.latent_dim,
+                f"Autoencoder-only reset observation for agent {k}",
+            )
+        self.observations = obs
+        return obs
+
+    def agent_observations(self, agent_id: str, all_agents: list, agent_selection: str, travel_times: list) -> np.ndarray:
+        full_obs = super().agent_observations(agent_id, all_agents, agent_selection, travel_times)
+        ae_obs = _validate_observation_size(
+            full_obs[self.BASE_OBS_SIZE:],
+            self.OBS_SIZE,
+            f"Autoencoder-only observation for agent {agent_id}",
+        )
+
+        self.observations[str(agent_id)] = ae_obs.copy()
+        return ae_obs
