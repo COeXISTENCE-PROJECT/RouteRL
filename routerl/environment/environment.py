@@ -384,10 +384,15 @@ class TrafficEnvironment(AECEnv):
         self.recorder = Recorder(self.plotter_params)
         observation_type = self.agent_params[kc.MACHINE_PARAMETERS][kc.OBSERVATION_TYPE]
         use_edge_subscriptions = observation_type in {
-            kc.TRIP_INFO_ETA_SUMO,
-            kc.TRIP_INFO_ETA_ROUTE_CONGESTION,
-            kc.ROUTE_CONGESTION,
-        }
+          kc.TRIP_INFO_ETA_SUMO,
+          kc.TRIP_INFO_ETA_ROUTE_CONGESTION,
+          kc.ROUTE_CONGESTION,
+          kc.OBS_PRIVATE_AND_PCA,
+          kc.OBS_PCA_ONLY,
+          kc.OBS_PRIVATE_TOP7,
+          kc.OBS_PRIVATE_AND_AE,
+          kc.OBS_AE_ONLY,
+      }
         self.simulator = SumoSimulator(
             self.simulation_params,
             self.path_gen_params,
@@ -1101,6 +1106,76 @@ class TrafficEnvironment(AECEnv):
                 self.simulator,
                 action_masks=self.action_masks,
                 include_action_mask_in_obs=self.use_action_masks
+            )
+        elif observation_type == kc.OBS_PRIVATE_AND_PCA:
+          return TripInfoWithETAPCA(
+              self.machine_agents,
+              self.human_agents,
+              self.simulation_params,
+              self.agent_params,
+              self.get_free_flow_times(invalid_pad=1e9),
+              self.simulator,
+              action_masks=self.action_masks,
+              include_action_mask_in_obs=self.use_action_masks,
+              records_dir=self.plotter_params.get(kc.RECORDS_FOLDER),
+          )
+        elif observation_type == kc.OBS_PRIVATE_ONLY:
+            return ObservationPrivateOnly(
+                self.machine_agents,
+                self.human_agents,
+                self.simulation_params,
+                self.agent_params,
+                self.get_free_flow_times(invalid_pad=1e9),
+                action_masks=self.action_masks,
+                include_action_mask_in_obs=self.use_action_masks,
+          )
+        elif observation_type == kc.OBS_PCA_ONLY:
+          return ObservationPCAOnly(
+              self.machine_agents,
+              self.human_agents,
+              self.simulation_params,
+              self.agent_params,
+              self.get_free_flow_times(invalid_pad=1e9),
+              self.simulator,
+              action_masks=self.action_masks,
+              include_action_mask_in_obs=self.use_action_masks,
+              records_dir=self.plotter_params.get(kc.RECORDS_FOLDER),
+          )
+        elif observation_type == kc.OBS_PRIVATE_TOP7:
+            return ObservationPrivateAndTop7PCA(
+                self.machine_agents,
+                self.human_agents,
+                self.simulation_params,
+                self.agent_params,
+                self.get_free_flow_times(invalid_pad=1e9),
+                self.simulator,
+                action_masks=self.action_masks,
+                include_action_mask_in_obs=self.use_action_masks,
+                records_dir=self.plotter_params.get(kc.RECORDS_FOLDER),
+            )
+        elif observation_type == kc.OBS_PRIVATE_AND_AE:
+            return ObservationPrivateAndAE(
+                self.machine_agents,
+                self.human_agents,
+                self.simulation_params,
+                self.agent_params,
+                self.get_free_flow_times(invalid_pad=1e9),
+                self.simulator,
+                action_masks=self.action_masks,
+                include_action_mask_in_obs=self.use_action_masks,
+                records_dir=self.plotter_params.get(kc.RECORDS_FOLDER),
+            )
+        elif observation_type == kc.OBS_AE_ONLY:
+            return ObservationAEOnly(
+                self.machine_agents,
+                self.human_agents,
+                self.simulation_params,
+                self.agent_params,
+                self.get_free_flow_times(invalid_pad=1e9),
+                self.simulator,
+                action_masks=self.action_masks,
+                include_action_mask_in_obs=self.use_action_masks,
+                records_dir=self.plotter_params.get(kc.RECORDS_FOLDER),
             )
         else:
             raise ValueError('[MODEL INVALID] Unrecognized observation type: ' + observation_type)
